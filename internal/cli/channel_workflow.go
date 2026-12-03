@@ -5,7 +5,9 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -159,7 +161,23 @@ func newWorkflowStatusCmd(flags *rootFlags) *cobra.Command {
 			if dbPath == "" {
 				dbPath = defaultDBPath("visor")
 			}
-			s, err := store.OpenWithContext(cmd.Context(), dbPath)
+			info, err := os.Stat(dbPath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if flags.asJSON {
+						enc := json.NewEncoder(cmd.OutOrStdout())
+						enc.SetIndent("", "  ")
+						return enc.Encode(map[string]int{})
+					}
+					fmt.Fprintln(cmd.OutOrStdout(), "No archived data. Run 'workflow archive' to sync.")
+					return nil
+				}
+				return fmt.Errorf("checking store: %w", err)
+			}
+			if info.IsDir() {
+				return fmt.Errorf("opening store: %s is a directory", dbPath)
+			}
+			s, err := store.OpenReadOnly(dbPath)
 			if err != nil {
 				return fmt.Errorf("opening store: %w", err)
 			}

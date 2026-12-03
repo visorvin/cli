@@ -4,7 +4,6 @@
 package cobratree
 
 import (
-	"regexp"
 	"strings"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
@@ -12,43 +11,71 @@ import (
 	"github.com/spf13/pflag"
 )
 
-var positionalPattern = regexp.MustCompile(`(?:^|\s)(?:<[^>]+>|\[[^\]]+\])`)
+type flagKind int
 
-func toolOptionsForFlags(cmd *cobra.Command) []mcplib.ToolOption {
+const (
+	flagString flagKind = iota
+	flagBool
+	flagNumber
+)
+
+type allowedFlag struct {
+	name        string
+	kind        flagKind
+	defaultTrue bool
+}
+
+// disallowedMCPFlags lists flag names that must never be exposed or forwarded
+// through MCP shell-out tools, even when defined locally on a command.
+var disallowedMCPFlags = map[string]bool{
+	"api-key": true,
+	"config":  true,
+	"db":      true,
+	"deliver": true,
+	"profile": true,
+}
+
+func allowedFlagsForCommand(cmd *cobra.Command) ([]mcplib.ToolOption, map[string]allowedFlag) {
 	var opts []mcplib.ToolOption
-	seen := map[string]bool{}
-	addFlag := func(flag *pflag.Flag) {
+	allowed := map[string]allowedFlag{}
+	cmd.NonInheritedFlags().VisitAll(func(flag *pflag.Flag) {
 		if flag == nil || flag.Hidden || flag.Deprecated != "" {
 			return
 		}
-		if seen[flag.Name] {
+		if flag.Name == "" || strings.HasPrefix(flag.Name, "-") || disallowedMCPFlags[flag.Name] {
 			return
 		}
-		seen[flag.Name] = true
-		opts = append(opts, toolOptionForFlag(flag))
-	}
-	cmd.InheritedFlags().VisitAll(addFlag)
-	cmd.NonInheritedFlags().VisitAll(addFlag)
-	return opts
+		if _, exists := allowed[flag.Name]; exists {
+			return
+		}
+		opt, kind := toolOptionForFlag(flag)
+		allowed[flag.Name] = allowedFlag{
+			name:        flag.Name,
+			kind:        kind,
+			defaultTrue: kind == flagBool && flag.DefValue == "true",
+		}
+		opts = append(opts, opt)
+	})
+	return opts, allowed
 }
 
-func toolOptionForFlag(flag *pflag.Flag) mcplib.ToolOption {
+func toolOptionForFlag(flag *pflag.Flag) (mcplib.ToolOption, flagKind) {
 	propOpts := []mcplib.PropertyOption{mcplib.Description(flagDescription(flag))}
 	if isRequired(flag) {
 		propOpts = append(propOpts, mcplib.Required())
 	}
 	switch flag.Value.Type() {
 	case "bool":
-		return mcplib.WithBoolean(flag.Name, propOpts...)
+		return mcplib.WithBoolean(flag.Name, propOpts...), flagBool
 	case "int", "int8", "int16", "int32", "int64",
 		"uint", "uint8", "uint16", "uint32", "uint64",
 		"float32", "float64", "count":
-		return mcplib.WithNumber(flag.Name, propOpts...)
+		return mcplib.WithNumber(flag.Name, propOpts...), flagNumber
 	case "string", "stringSlice", "stringArray", "duration":
-		return mcplib.WithString(flag.Name, propOpts...)
+		return mcplib.WithString(flag.Name, propOpts...), flagString
 	default:
 		propOpts[0] = mcplib.Description(flagDescription(flag) + " (unknown Cobra flag type " + flag.Value.Type() + "; pass as a string)")
-		return mcplib.WithString(flag.Name, propOpts...)
+		return mcplib.WithString(flag.Name, propOpts...), flagString
 	}
 }
 
@@ -69,8 +96,4 @@ func isRequired(flag *pflag.Flag) bool {
 	}
 	_, ok := flag.Annotations[cobra.BashCompOneRequiredFlag]
 	return ok
-}
-
-func commandTakesArgs(cmd *cobra.Command) bool {
-	return positionalPattern.MatchString(cmd.Use)
 }

@@ -4,24 +4,24 @@
 package mcp
 
 import (
-	"strings"
 	"testing"
 )
 
 // TestValidateReadOnlyQuery_AllowsSelectAndWITH pins the contract: the MCP
-// sql tool's allowlist accepts SELECT and WITH-prefix queries, including
-// CTEs, mixed case, leading whitespace, leading SQL comments, and leading
-// statement separators. SELECT-form CTEs ("WITH x AS (SELECT ...) SELECT")
-// must work because novel CLI sql commands in the public library accept
-// them as legitimate read-only queries; the MCP surface keeps parity.
+// sql tool's allowlist accepts single-statement SELECT and WITH...SELECT
+// queries, including CTEs, mixed case, leading whitespace, comments,
+// quoted literals containing semicolons/keywords, scalar replace(...), and
+// an optional single trailing semicolon.
 func TestValidateReadOnlyQuery_AllowsSelectAndWITH(t *testing.T) {
 	allowed := []string{
 		"SELECT 1",
+		"SELECT 1;",
+		"SELECT 1; -- trailing comment",
+		"SELECT 1; /* trailing comment */",
 		"select * from resources",
 		"  SELECT 1",
 		"\tSELECT 1",
 		"\nSELECT 1",
-		";SELECT 1",
 		"-- comment\nSELECT 1",
 		"/* comment */ SELECT 1",
 		"/* comment */SELECT 1",
@@ -29,7 +29,18 @@ func TestValidateReadOnlyQuery_AllowsSelectAndWITH(t *testing.T) {
 		"-- one\n-- two\nSELECT 1",
 		"/* a *//* b */ SELECT 1",
 		"WITH r AS (SELECT 1) SELECT * FROM r",
-		"with r as (select 1) select * from r",
+		"with r as (select 1) select * from r;",
+		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT * FROM c",
+		"SELECT ';' FROM resources",
+		"SELECT 'a''; ATTACH DATABASE ''/tmp/x.db'' AS e' AS literal",
+		"SELECT 'ATTACH; VACUUM; DROP TABLE' AS msg",
+		`SELECT "delete", [update], ` + "`pragma`" + ` FROM resources`,
+		"SELECT /* ; VACUUM INTO '/tmp/x.db' */ 1",
+		"SELECT 1 -- ; ATTACH DATABASE '/tmp/x.db' AS evil",
+		"SELECT replace(make, 'a', 'b') FROM listings",
+		"SELECT replace /* comment */ (make, 'a', 'b') FROM listings",
+		"SELECT x'4142'",
+		"SELECT * FROM pragma_table_info('listings')",
 	}
 	for _, q := range allowed {
 		if err := validateReadOnlyQuery(q); err != nil {
@@ -38,34 +49,72 @@ func TestValidateReadOnlyQuery_AllowsSelectAndWITH(t *testing.T) {
 	}
 }
 
-// TestValidateReadOnlyQuery_RejectsBypassVectors covers the comment-prefix
-// bypass class that defeated the earlier prefix-blocklist gate. mode=ro on
-// modernc.org/sqlite does not block VACUUM INTO (writes a fresh file) or
-// ATTACH DATABASE (opens a separate writable handle), so the gate is the
-// only defense against those vectors. A successful bypass at this layer
-// would let an MCP-trusting agent silently exfiltrate the local database.
+// TestValidateReadOnlyQuery_RejectsBypassVectors covers comment-prefix,
+// multi-statement, CTE-wrapped DML, dangerous-keyword, and lexer-differential
+// bypass vectors.
 func TestValidateReadOnlyQuery_RejectsBypassVectors(t *testing.T) {
 	rejected := []string{
 		"VACUUM INTO '/tmp/x.db'",
 		"ATTACH DATABASE 'file:/tmp/x.db?mode=rwc' AS evil",
+		"ATTACH ('/tmp/x.db') AS evil",
 		"INSERT INTO resources VALUES ('x', 'y', '{}')",
 		"UPDATE resources SET resource_type = 'evil'",
 		"DELETE FROM resources",
 		"REPLACE INTO resources VALUES ('seed', 'evil', '{}')",
 		"DROP TABLE resources",
+		"ALTER TABLE resources ADD COLUMN evil TEXT",
+		"CREATE TABLE evil (id TEXT)",
 		"PRAGMA writable_schema = ON",
 		"REINDEX",
 		"DETACH DATABASE x",
+		"EXPLAIN SELECT 1",
+		"VALUES (1)",
 		"/* x */ VACUUM INTO '/tmp/exfil.db'",
 		"/* x */VACUUM INTO '/tmp/exfil.db'",
 		"-- x\nVACUUM INTO '/tmp/exfil.db'",
 		"/**/VACUUM INTO '/tmp/exfil.db'",
 		"/* x */ ATTACH DATABASE 'file:/tmp/x.db?mode=rwc' AS evil",
 		"-- x\nATTACH DATABASE '/tmp/x.db' AS evil",
+		";SELECT 1",
 		";VACUUM INTO '/tmp/x.db'",
 		"; ; VACUUM INTO '/tmp/x.db'",
 		"/* a */ /* b */ INSERT INTO t VALUES (1)",
-		"/* outer /* not nested */ */ SELECT 1", // SQLite doesn't nest, so trailing "*/" closes; second SELECT remains. Reject — the gate must err on the side of caution when the leading shape is suspicious.
+		"/* outer /* not nested */ */ SELECT 1",
+		// Multi-statement smuggling
+		"SELECT 1; SELECT 2",
+		"SELECT 1; ATTACH DATABASE 'file:/tmp/x.db?mode=rwc' AS evil",
+		"SELECT 1; VACUUM INTO '/tmp/exfil.db'",
+		"SELECT 1; DROP TABLE resources",
+		"SELECT 1; PRAGMA query_only = OFF",
+		"SELECT 1; -- comment\nVACUUM INTO '/tmp/exfil.db'",
+		"SELECT 1; /* comment */ ATTACH DATABASE '/tmp/x.db' AS evil",
+		"SELECT 1;;",
+		`SELECT 'a\'; ATTACH DATABASE '/tmp/x.db' AS evil`,
+		// CTE-wrapped writes and embedded forbidden keywords
+		"WITH x AS (SELECT 1) INSERT INTO resources VALUES ('a', 'b', '{}')",
+		"WITH x AS (SELECT 1) UPDATE resources SET data = '{}'",
+		"WITH x AS (SELECT 1) DELETE FROM resources",
+		"WITH x AS (SELECT 1) REPLACE INTO resources VALUES ('a', 'b', '{}')",
+		"WITH x AS (SELECT 1) DROP TABLE resources",
+		"WITH x AS (SELECT 1) CREATE TABLE evil (a INT)",
+		"WITH x AS (SELECT 1) ALTER TABLE resources ADD COLUMN x TEXT",
+		"WITH x AS (SELECT 1) ATTACH DATABASE '/tmp/x.db' AS evil",
+		"WITH x AS (SELECT 1) DETACH DATABASE main",
+		"WITH x AS (SELECT 1) VACUUM INTO '/tmp/x.db'",
+		"WITH x AS (SELECT 1) PRAGMA user_version = 99",
+		"WITH x AS (SELECT 1) REINDEX",
+		"WITH/**/x/**/AS/**/(SELECT 1)DELETE FROM resources",
+		// Word-boundary, malformed, and NUL-byte differentials
+		"SELECTfoo 1",
+		"WITHfoo x AS (SELECT 1) SELECT 1",
+		"SELECT 'unterminated",
+		`SELECT "unterminated`,
+		"SELECT `unterminated",
+		"SELECT [unterminated",
+		"SELECT /* unterminated",
+		"SELECT (1",
+		"SELECT 1)",
+		"SELECT 1\x00; ATTACH DATABASE '/tmp/x.db' AS evil",
 		"-- only a comment",
 		"/* only a comment */",
 		"",
@@ -75,36 +124,6 @@ func TestValidateReadOnlyQuery_RejectsBypassVectors(t *testing.T) {
 	for _, q := range rejected {
 		if err := validateReadOnlyQuery(q); err == nil {
 			t.Errorf("validateReadOnlyQuery(%q) = nil, want error", q)
-		}
-	}
-}
-
-// TestStripLeadingSQLNoise checks the helper directly so a regression in the
-// stripping logic (off-by-one on /* */ length, missing newline handling on
-// --) surfaces close to the source rather than only via the integration
-// behavior of validateReadOnlyQuery.
-func TestStripLeadingSQLNoise(t *testing.T) {
-	cases := []struct {
-		in, want string
-	}{
-		{"SELECT 1", "SELECT 1"},
-		{"  SELECT 1", "SELECT 1"},
-		{"\t\nSELECT 1", "SELECT 1"},
-		{";SELECT 1", "SELECT 1"},
-		{";; ;SELECT 1", "SELECT 1"},
-		{"-- x\nSELECT 1", "SELECT 1"},
-		{"-- x\n-- y\nSELECT 1", "SELECT 1"},
-		{"/* x */SELECT 1", "SELECT 1"},
-		{"/**/SELECT 1", "SELECT 1"},
-		{"/* x */ /* y */ SELECT 1", "SELECT 1"},
-		{"-- only", ""},
-		{"/* only", ""},
-		{"", ""},
-	}
-	for _, c := range cases {
-		got := stripLeadingSQLNoise(c.in)
-		if !strings.EqualFold(got, c.want) {
-			t.Errorf("stripLeadingSQLNoise(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
