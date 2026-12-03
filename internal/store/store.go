@@ -55,18 +55,19 @@ func Open(dbPath string) (*Store, error) {
 }
 
 // OpenReadOnly opens an existing SQLite store at dbPath in read-only mode.
-// mode=ro rejects direct and CTE-wrapped writes (INSERT, UPDATE, DELETE,
-// REPLACE, "WITH x AS (...) INSERT ...") at the driver level. Skips
-// MkdirAll and migrate; the file is expected to exist.
+// mode=ro plus PRAGMA query_only=ON reject direct, CTE-wrapped, and attached
+// writes at the driver level. Skips MkdirAll and migrate; the file is expected
+// to exist.
 //
 // The file: URI prefix is load-bearing: modernc.org/sqlite only honors
 // SQLite's URI query parameters (mode, cache, etc.) when the DSN starts
 // with "file:". Without the prefix, "?mode=ro" is silently dropped and
-// the connection opens read-write. Underscore-prefixed driver pragmas
-// (_journal_mode, _busy_timeout, etc.) work either way; they're parsed
-// out of the DSN by the driver before sqlite3_open_v2.
+// the connection opens read-write. Special URI characters in dbPath are
+// percent-encoded so caller-supplied paths cannot inject URI query options.
 func OpenReadOnly(dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=ON&_temp_store=MEMORY&_mmap_size=268435456")
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(dbPath)
+	dsn := "file:" + escaped + "?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening database (read-only): %w", err)
 	}

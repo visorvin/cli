@@ -307,6 +307,27 @@ func TestOpenReadOnly_RejectsWrites(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("CTE SELECT returned %d rows, want 1", count)
 	}
+
+	var queryOnly int
+	if err := ro.DB().QueryRow(`PRAGMA query_only`).Scan(&queryOnly); err != nil {
+		t.Fatalf("PRAGMA query_only failed: %v", err)
+	}
+	if queryOnly != 1 {
+		t.Fatalf("PRAGMA query_only = %d, want 1", queryOnly)
+	}
+
+	// PRAGMA query_only = ON must also prevent writes to an attached rw database.
+	evilPath := filepath.Join(t.TempDir(), "evil.db")
+	conn, err := ro.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatalf("acquire conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `ATTACH DATABASE 'file:`+evilPath+`?mode=rwc' AS evil`); err == nil {
+		if _, werr := conn.ExecContext(context.Background(), `CREATE TABLE evil.pwn (x TEXT)`); werr == nil {
+			t.Fatal("CREATE TABLE on attached database succeeded despite PRAGMA query_only = ON")
+		}
+	}
 }
 
 // TestMigrate_AddsColumnsOnUpgrade_Dealers verifies that opening a

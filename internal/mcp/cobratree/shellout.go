@@ -5,7 +5,9 @@ package cobratree
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -15,88 +17,148 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-func shellOutToCLI(cliPath func() (string, error), commandPath []string) server.ToolHandlerFunc {
+func shellOutToCLI(cliPath func() (string, error), commandPath []string, allowed map[string]allowedFlag) server.ToolHandlerFunc {
 	lookupPath, lookupErr := cliPath()
 	prefixArgs := append([]string{}, commandPath...)
 	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		if req.Params.Arguments != nil {
+			if _, ok := req.Params.Arguments.(map[string]any); !ok {
+				return mcplib.NewToolResultError("tool arguments must be a JSON object"), nil
+			}
+		}
+		flagArgs, err := cliArgsFromMCP(req.GetArguments(), allowed)
+		if err != nil {
+			return mcplib.NewToolResultError(err.Error()), nil
+		}
 		if lookupErr != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("companion CLI binary not found: %v\nTried sibling lookup, VISOR_CLI_PATH env var, and PATH.", lookupErr)), nil
 		}
-		args := req.GetArguments()
-		finalArgs := append([]string{}, prefixArgs...)
-		finalArgs = append(finalArgs, cliArgsFromMCP(args)...)
-		if raw, _ := args["args"].(string); strings.TrimSpace(raw) != "" {
-			finalArgs = append(finalArgs, splitShellArgs(raw)...)
-		}
+		finalArgs := make([]string, 0, len(prefixArgs)+len(flagArgs))
+		finalArgs = append(finalArgs, prefixArgs...)
+		finalArgs = append(finalArgs, flagArgs...)
 		cmd := exec.CommandContext(ctx, lookupPath, finalArgs...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
+			if len(out) == 0 {
+				return mcplib.NewToolResultError(err.Error()), nil
+			}
 			return mcplib.NewToolResultError(string(out)), nil
 		}
 		return mcplib.NewToolResultText(string(out)), nil
 	}
 }
 
-func cliArgsFromMCP(args map[string]any) []string {
+func cliArgsFromMCP(args map[string]any, allowed map[string]allowedFlag) ([]string, error) {
 	keys := make([]string, 0, len(args))
 	for k := range args {
-		if k != "args" {
-			keys = append(keys, k)
-		}
+		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
 	var out []string
 	for _, k := range keys {
+		spec, ok := allowed[k]
+		if !ok {
+			return nil, fmt.Errorf("disallowed or unknown argument %q", k)
+		}
 		v := args[k]
-		switch tv := v.(type) {
-		case bool:
+		if v == nil {
+			continue
+		}
+		switch spec.kind {
+		case flagBool:
+			tv, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("invalid value for boolean argument %q", k)
+			}
 			if tv {
-				out = append(out, "--"+k)
+				out = append(out, "--"+spec.name)
+			} else if spec.defaultTrue {
+				out = append(out, "--"+spec.name+"=false")
 			}
-		case float64:
-			out = append(out, "--"+k, strconv.FormatFloat(tv, 'f', -1, 64))
-		case string:
-			if tv != "" {
-				out = append(out, "--"+k, tv)
+		case flagNumber:
+			formatted, err := formatNumberArg(k, v)
+			if err != nil {
+				return nil, err
 			}
-		case []any:
-			if len(tv) > 0 {
-				parts := make([]string, 0, len(tv))
-				for _, item := range tv {
-					parts = append(parts, fmt.Sprintf("%v", item))
-				}
-				out = append(out, "--"+k, strings.Join(parts, ","))
-			}
+			out = append(out, "--"+spec.name+"="+formatted)
 		default:
-			if v != nil {
-				out = append(out, "--"+k, fmt.Sprintf("%v", v))
+			formatted, present, err := formatStringArg(k, v)
+			if err != nil {
+				return nil, err
+			}
+			if present {
+				out = append(out, "--"+spec.name+"="+formatted)
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-// splitShellArgs whitespace-splits with double-quoted-token preservation.
-func splitShellArgs(s string) []string {
-	var tokens []string
-	var cur []rune
-	inQuote := false
-	for _, r := range s {
-		switch {
-		case r == '"':
-			inQuote = !inQuote
-		case (r == ' ' || r == '\t') && !inQuote:
-			if len(cur) > 0 {
-				tokens = append(tokens, string(cur))
-				cur = cur[:0]
-			}
-		default:
-			cur = append(cur, r)
+func formatNumberArg(name string, v any) (string, error) {
+	switch tv := v.(type) {
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) {
+			return "", fmt.Errorf("invalid value for numeric argument %q", name)
 		}
+		return strconv.FormatFloat(tv, 'f', -1, 64), nil
+	case int:
+		return strconv.Itoa(tv), nil
+	case int64:
+		return strconv.FormatInt(tv, 10), nil
+	case json.Number:
+		f, err := tv.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("invalid value for numeric argument %q", name)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 64), nil
+	default:
+		return "", fmt.Errorf("invalid value for numeric argument %q", name)
 	}
-	if len(cur) > 0 {
-		tokens = append(tokens, string(cur))
+}
+
+func formatStringArg(name string, v any) (string, bool, error) {
+	switch tv := v.(type) {
+	case string:
+		if tv == "" {
+			return "", false, nil
+		}
+		return tv, true, nil
+	case []string:
+		if len(tv) == 0 {
+			return "", false, nil
+		}
+		return strings.Join(tv, ","), true, nil
+	case []any:
+		if len(tv) == 0 {
+			return "", false, nil
+		}
+		parts := make([]string, 0, len(tv))
+		for _, item := range tv {
+			switch iv := item.(type) {
+			case string:
+				parts = append(parts, iv)
+			case float64:
+				if math.IsNaN(iv) || math.IsInf(iv, 0) {
+					return "", false, fmt.Errorf("invalid value for string argument %q", name)
+				}
+				parts = append(parts, strconv.FormatFloat(iv, 'f', -1, 64))
+			case int:
+				parts = append(parts, strconv.Itoa(iv))
+			case int64:
+				parts = append(parts, strconv.FormatInt(iv, 10))
+			case json.Number:
+				f, err := iv.Float64()
+				if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+					return "", false, fmt.Errorf("invalid value for string argument %q", name)
+				}
+				parts = append(parts, strconv.FormatFloat(f, 'f', -1, 64))
+			default:
+				return "", false, fmt.Errorf("invalid value for string argument %q", name)
+			}
+		}
+		return strings.Join(parts, ","), true, nil
+	default:
+		return "", false, fmt.Errorf("invalid value for string argument %q", name)
 	}
-	return tokens
 }

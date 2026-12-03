@@ -581,58 +581,208 @@ func handleSearch(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.Call
 	return mcplib.NewToolResultText(string(data)), nil
 }
 
+type sqlTokenKind int
+
+const (
+	sqlTokenWord sqlTokenKind = iota
+	sqlTokenSemicolon
+	sqlTokenLParen
+	sqlTokenRParen
+	sqlTokenLiteral
+	sqlTokenOther
+)
+
+type sqlToken struct {
+	kind  sqlTokenKind
+	upper string
+}
+
+var forbiddenSQLKeywords = map[string]bool{
+	"ATTACH":  true,
+	"DETACH":  true,
+	"VACUUM":  true,
+	"PRAGMA":  true,
+	"INSERT":  true,
+	"UPDATE":  true,
+	"DELETE":  true,
+	"DROP":    true,
+	"ALTER":   true,
+	"CREATE":  true,
+	"REPLACE": true,
+	"REINDEX": true,
+}
+
 // validateReadOnlyQuery gates the MCP sql tool. The agent contract advertised
 // to the host is ReadOnlyHintAnnotation(true); a false annotation on a
 // mutating tool lets MCP hosts auto-approve writes and is treated as a real
 // bug per the project's agent-native security model.
 //
-// The gate is an allowlist (SELECT or WITH only) applied AFTER stripping the
-// leading whitespace, line comments, block comments, and semicolons that
-// SQLite itself ignores before parsing. A naive HasPrefix check on a
-// keyword blocklist is bypassable by prefixing the dangerous statement with
-// "/* x */" or "-- x\n" — TrimSpace strips outer whitespace but does not
-// understand SQL comment syntax. Combined with the empirical fact that
-// modernc.org/sqlite's mode=ro does NOT block VACUUM INTO (writes a snapshot
-// to a new file) or ATTACH DATABASE (opens a separate writable handle),
-// such a bypass produces silent exfiltration to an attacker-chosen path.
+// The query is tokenized with SQLite's lexical rules (whitespace, -- and /* */
+// comments, single/double/backtick/bracket quoting, and blob literals) before
+// enforcing:
+//   - single statement only (at most one trailing semicolon, no NUL bytes),
+//   - leading keyword must be SELECT or WITH,
+//   - no dangerous SQLite keywords (ATTACH, DETACH, VACUUM, PRAGMA, INSERT,
+//     UPDATE, DELETE, DROP, ALTER, CREATE, REPLACE, REINDEX) anywhere in the
+//     statement (except the read-only scalar function replace(...)).
 //
-// SELECT and WITH are the only allowed leading keywords. WITH supports
-// SELECT-form CTEs; CTE-wrapped writes ("WITH x AS (...) INSERT ...") are
-// caught by OpenReadOnly's mode=ro one layer down. PRAGMA, ATTACH, VACUUM,
-// and every other DDL/DML keyword fail at this gate before reaching SQLite.
+// Combined with store.OpenReadOnly (mode=ro + PRAGMA query_only=ON), this
+// blocks both multi-statement smuggling ("SELECT 1; VACUUM INTO ...") and
+// CTE-wrapped writes ("WITH x AS (...) INSERT ...") before reaching SQLite.
 func validateReadOnlyQuery(query string) error {
-	upper := strings.ToUpper(stripLeadingSQLNoise(query))
-	if !strings.HasPrefix(upper, "SELECT") && !strings.HasPrefix(upper, "WITH") {
+	if strings.IndexByte(query, 0) >= 0 {
+		return fmt.Errorf("SQL query must not contain NUL bytes")
+	}
+
+	tokens, err := tokenizeSQL(query)
+	if err != nil {
+		return err
+	}
+	if len(tokens) == 0 {
 		return fmt.Errorf("only SELECT queries are allowed")
 	}
+
+	if tokens[len(tokens)-1].kind == sqlTokenSemicolon {
+		tokens = tokens[:len(tokens)-1]
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("only SELECT queries are allowed")
+	}
+	for _, tok := range tokens {
+		if tok.kind == sqlTokenSemicolon {
+			return fmt.Errorf("multiple SQL statements are not allowed")
+		}
+	}
+
+	if tokens[0].kind != sqlTokenWord || (tokens[0].upper != "SELECT" && tokens[0].upper != "WITH") {
+		return fmt.Errorf("only SELECT queries are allowed")
+	}
+
+	depth := 0
+	for i, tok := range tokens {
+		switch tok.kind {
+		case sqlTokenLParen:
+			depth++
+		case sqlTokenRParen:
+			depth--
+			if depth < 0 {
+				return fmt.Errorf("unbalanced parentheses in SQL query")
+			}
+		case sqlTokenWord:
+			if !forbiddenSQLKeywords[tok.upper] {
+				continue
+			}
+			if tok.upper == "REPLACE" && i+1 < len(tokens) && tokens[i+1].kind == sqlTokenLParen {
+				continue
+			}
+			return fmt.Errorf("disallowed SQL keyword %q in read-only query", tok.upper)
+		}
+	}
+	if depth != 0 {
+		return fmt.Errorf("unbalanced parentheses in SQL query")
+	}
+
 	return nil
 }
 
-// stripLeadingSQLNoise removes leading whitespace, SQL line comments
-// (-- to end of line), block comments (/* ... */), and statement
-// separators (;) from query. SQLite skips these before parsing the first
-// keyword, so a security gate that does not strip them mismatches what the
-// driver actually executes.
-func stripLeadingSQLNoise(query string) string {
-	for {
-		query = strings.TrimLeft(query, " \t\r\n;")
+func tokenizeSQL(query string) ([]sqlToken, error) {
+	var tokens []sqlToken
+	n := len(query)
+	for i := 0; i < n; {
+		ch := query[i]
 		switch {
-		case strings.HasPrefix(query, "--"):
-			if idx := strings.IndexByte(query, '\n'); idx >= 0 {
-				query = query[idx+1:]
-				continue
+		case isSQLSpace(ch):
+			i++
+		case ch == '-' && i+1 < n && query[i+1] == '-':
+			i += 2
+			for i < n && query[i] != '\n' {
+				i++
 			}
-			return ""
-		case strings.HasPrefix(query, "/*"):
-			if idx := strings.Index(query[2:], "*/"); idx >= 0 {
-				query = query[2+idx+2:]
-				continue
+		case ch == '/' && i+1 < n && query[i+1] == '*':
+			end := strings.Index(query[i+2:], "*/")
+			if end < 0 {
+				return nil, fmt.Errorf("unterminated block comment in SQL query")
 			}
-			return ""
+			i += 2 + end + 2
+		case ch == '\'' || ch == '"' || ch == '`':
+			next, err := scanSQLQuoted(query, i, ch)
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, sqlToken{kind: sqlTokenLiteral})
+			i = next
+		case ch == '[':
+			end := strings.IndexByte(query[i+1:], ']')
+			if end < 0 {
+				return nil, fmt.Errorf("unterminated bracketed identifier in SQL query")
+			}
+			tokens = append(tokens, sqlToken{kind: sqlTokenLiteral})
+			i += 1 + end + 1
+		case (ch == 'x' || ch == 'X') && i+1 < n && query[i+1] == '\'':
+			next, err := scanSQLQuoted(query, i+1, '\'')
+			if err != nil {
+				return nil, err
+			}
+			tokens = append(tokens, sqlToken{kind: sqlTokenLiteral})
+			i = next
+		case ch == ';':
+			tokens = append(tokens, sqlToken{kind: sqlTokenSemicolon})
+			i++
+		case ch == '(':
+			tokens = append(tokens, sqlToken{kind: sqlTokenLParen})
+			i++
+		case ch == ')':
+			tokens = append(tokens, sqlToken{kind: sqlTokenRParen})
+			i++
+		case isSQLIdentStart(ch):
+			start := i
+			i++
+			for i < n && isSQLIdentPart(query[i]) {
+				i++
+			}
+			tokens = append(tokens, sqlToken{
+				kind:  sqlTokenWord,
+				upper: strings.ToUpper(query[start:i]),
+			})
+		case ch >= '0' && ch <= '9':
+			i++
+			for i < n && isSQLIdentPart(query[i]) {
+				i++
+			}
+			tokens = append(tokens, sqlToken{kind: sqlTokenOther})
 		default:
-			return query
+			tokens = append(tokens, sqlToken{kind: sqlTokenOther})
+			i++
 		}
 	}
+	return tokens, nil
+}
+
+func scanSQLQuoted(query string, start int, quote byte) (int, error) {
+	n := len(query)
+	for i := start + 1; i < n; i++ {
+		if query[i] != quote {
+			continue
+		}
+		if i+1 < n && query[i+1] == quote {
+			i++
+			continue
+		}
+		return i + 1, nil
+	}
+	return 0, fmt.Errorf("unterminated quoted literal in SQL query")
+}
+
+func isSQLSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f'
+}
+
+func isSQLIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch >= 0x80
+}
+
+func isSQLIdentPart(ch byte) bool {
+	return isSQLIdentStart(ch) || (ch >= '0' && ch <= '9') || ch == '$'
 }
 
 func handleSQL(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {

@@ -44,13 +44,25 @@ need tar
 
 print_banner
 
+EXPECTED_RELEASE_PREFIX="https://github.com/visorvin/cli/releases/"
+
+validate_release_url() {
+  case "$1" in
+    "${EXPECTED_RELEASE_PREFIX}"*) ;;
+    *) fail "unexpected download URL (must start with ${EXPECTED_RELEASE_PREFIX}): $1" ;;
+  esac
+  case "$1" in
+    *'/../'*|*'/..') fail "invalid download URL: $1" ;;
+  esac
+}
+
 if [ "$VERSION" = "latest" ]; then
   release_url="https://api.github.com/repos/$REPO/releases/latest"
 else
   release_url="https://api.github.com/repos/$REPO/releases/tags/$VERSION"
 fi
 
-json=$(curl -fsSL "$release_url")
+json=$(curl --proto '=https' --tlsv1.2 -fsSL "$release_url")
 asset_url=$(printf '%s\n' "$json" \
   | grep '"browser_download_url"' \
   | sed -E 's/.*"browser_download_url": "([^"]+)".*/\1/' \
@@ -58,6 +70,7 @@ asset_url=$(printf '%s\n' "$json" \
   | head -n 1 || true)
 
 [ -n "$asset_url" ] || fail "could not find a ${os}_${arch} release asset for $REPO $VERSION"
+validate_release_url "$asset_url"
 
 checksums_url=$(printf '%s\n' "$json" \
   | grep '"browser_download_url"' \
@@ -65,29 +78,32 @@ checksums_url=$(printf '%s\n' "$json" \
   | grep -E 'checksums\.txt$' \
   | head -n 1 || true)
 
+[ -n "$checksums_url" ] || fail "could not find checksums.txt release asset for $REPO $VERSION"
+validate_release_url "$checksums_url"
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-archive="$tmp/$(basename "$asset_url")"
+archive_name=$(basename "$asset_url")
+archive="$tmp/$archive_name"
+checksums="$tmp/checksums.txt"
 
 printf 'Downloading %s\n' "$asset_url"
-curl -fL "$asset_url" -o "$archive"
+curl --proto '=https' --tlsv1.2 -fL "$asset_url" -o "$archive"
 
-if [ -n "$checksums_url" ]; then
-  checksums="$tmp/checksums.txt"
-  curl -fsSL "$checksums_url" -o "$checksums"
-  expected=$(grep "  $(basename "$archive")$" "$checksums" | awk '{print $1}' || true)
-  [ -n "$expected" ] || fail "checksum for $(basename "$archive") not found"
+curl --proto '=https' --tlsv1.2 -fsSL "$checksums_url" -o "$checksums" \
+  || fail "failed to download checksums.txt from $checksums_url"
+expected=$(awk -v file="$archive_name" '{ sub(/\r$/, "") } $2 == file { print $1; exit }' "$checksums")
+[ -n "$expected" ] || fail "checksum for $archive_name not found"
 
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$archive" | awk '{print $1}')
-  elif command -v shasum >/dev/null 2>&1; then
-    actual=$(shasum -a 256 "$archive" | awk '{print $1}')
-  else
-    fail "sha256sum or shasum is required to verify the download"
-  fi
-
-  [ "$actual" = "$expected" ] || fail "checksum mismatch"
+if command -v sha256sum >/dev/null 2>&1; then
+  actual=$(sha256sum "$archive" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+  actual=$(shasum -a 256 "$archive" | awk '{print $1}')
+else
+  fail "sha256sum or shasum is required to verify the download"
 fi
+
+[ "$actual" = "$expected" ] || fail "checksum mismatch"
 
 tar -xzf "$archive" -C "$tmp"
 visor_bin=$(find "$tmp" -type f -name visor -perm -u+x | head -n 1 || true)
