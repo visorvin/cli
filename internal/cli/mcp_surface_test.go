@@ -47,6 +47,17 @@ func TestVisorMCPExposesCurrentListingFilters(t *testing.T) {
 	}
 }
 
+func TestVisorMCPDoesNotExposeLogin(t *testing.T) {
+	s := server.NewMCPServer("visor-mcp-test", "0", server.WithToolCapabilities(false))
+	mcptools.RegisterTools(s)
+
+	for name := range s.ListTools() {
+		if strings.Contains(name, "login") {
+			t.Errorf("visor-mcp exposes %q; a sign-in needs a person and a browser", name)
+		}
+	}
+}
+
 func TestVisorMCPCobratreeToolsRejectDisallowedFlags(t *testing.T) {
 	s := server.NewMCPServer("visor-mcp-test", "0", server.WithToolCapabilities(false))
 	mcptools.RegisterTools(s)

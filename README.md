@@ -39,26 +39,74 @@ go install github.com/visorvin/cli/cmd/visor-mcp@latest
 
 ## Authentication
 
-Set a Visor API key:
+Sign in through your browser:
+
+```bash
+visor login
+visor doctor
+```
+
+`visor login` prints a link and a short code, opens the link in your browser, and waits while you approve the code. It then stores an API key in `~/.config/visor/config.toml` and never prints the key. `visor auth login` is the same command.
+
+| Flag | Effect |
+| --- | --- |
+| `--email you@example.com` | Name the account you will sign in with. |
+| `--no-browser` | Print the link without opening it. The CLI also skips the browser over SSH and on Linux with no display. |
+| `--no-wait` | Report the sign-in and exit instead of waiting. |
+| `--timeout 90s` | Wait this long for approval. The default is until the code expires. |
+
+### Sign-in for agents
+
+With `--json`, `--agent`, `--no-input`, or `--yes`, `visor login` opens no browser and prints one JSON object per line: the pending sign-in, then the result.
+
+```bash
+visor login --agent
+```
+
+```json
+{"status":"pending","verification_uri":"https://visor.vin/connect","verification_uri_complete":"https://visor.vin/connect?code=BCDF-GHJK","user_code":"BCDF-GHJK","expires_in":900}
+{"status":"approved","config_path":"/home/you/.config/visor/config.toml"}
+```
+
+Show the person `verification_uri_complete` and `user_code`. The code is good for `expires_in` seconds.
+
+A shell with a short command limit can sign in across several runs. The pending sign-in is saved beside the config file, in `~/.config/visor/config.toml.pending-login.json`, and every later `visor login` resumes it and prints the same link and code until it ends:
+
+```bash
+visor login --agent --no-wait        # start, print the pending sign-in, exit 0
+visor login --agent --timeout 60s    # check for up to 60 seconds; repeat while it exits 9
+```
+
+`--no-wait` on a sign-in that is already pending checks it once.
+
+| Outcome | Last `status` printed | Exit code |
+| --- | --- | --- |
+| Approved; key stored | `approved` | 0 |
+| Still pending, with `--no-wait` | `pending` | 0 |
+| Declined in the browser | `denied` | 4 |
+| Already used or revoked | `invalid` | 4 |
+| Code expired | `expired` | 8 |
+| `--timeout` passed; run `visor login` again | `pending` | 9 |
+
+`visor auth status` and `visor doctor` show a pending sign-in. `visor auth logout` discards it along with the stored key.
+
+### API keys for CI
+
+Where no person can approve a sign-in, set a Visor API key in the environment:
 
 ```bash
 export VISOR_API_KEY="your-key-here"
 visor doctor
 ```
 
-You can also store a token locally. For humans, use the secure prompt:
-
-```bash
-visor auth set-token
-visor auth status
-```
-
-For agents and scripts, pipe the token over stdin so it does not appear in process arguments:
+Or store one locally. Pipe it over stdin so it does not appear in process arguments:
 
 ```bash
 printf '%s' "$VISOR_API_KEY" | visor auth set-token --stdin
 visor auth status
 ```
+
+At a terminal, `visor auth set-token` prompts for the key without echoing it. When `VISOR_API_KEY` is set, it is used instead of the stored key.
 
 Config is stored at `~/.config/visor/config.toml`. Local cache/data lives under `~/.cache/visor`, `~/.local/share/visor`, and `~/.visor` depending on feature.
 
@@ -195,6 +243,8 @@ Live smoke test with a read-only key:
 ```bash
 VISOR_API_KEY="$VISOR_API_KEY" visor listings list --limit 1 --json
 ```
+
+`visor login` signs in against `https://mcp.visor.vin`. Set `VISOR_AUTH_URL` to use another authorization server.
 
 ## Release
 

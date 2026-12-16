@@ -17,7 +17,15 @@ visor --version
 visor doctor
 ```
 
-Set `VISOR_API_KEY` in the environment or store it with:
+When `visor doctor` reports no credentials and `VISOR_API_KEY` is unset, sign in with the person's help:
+
+1. Run `visor login --agent --no-wait`. It prints `{"status":"pending","verification_uri_complete":"…","user_code":"…","expires_in":900}`. If a second line says `{"status":"approved",…}`, an earlier sign-in just finished: the key is stored and you are done.
+2. Show the person `verification_uri_complete` and `user_code`, and ask them to approve the code in their browser.
+3. Run `visor login --agent --timeout 60s` and repeat while it exits 9. It resumes the same sign-in. Done when it prints `{"status":"approved",…}` and exits 0; the API key is stored and never printed.
+
+On exit 8 the code expired: start again at step 1. On exit 4 the person declined or the sign-in is no longer valid: ask them how to proceed.
+
+When `VISOR_API_KEY` is set, the CLI uses it directly. To store it instead:
 
 ```bash
 printf '%s' "$VISOR_API_KEY" | visor auth set-token --stdin

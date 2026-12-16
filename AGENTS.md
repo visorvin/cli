@@ -28,7 +28,11 @@ API code, then review the entire generated diff and rerun tests/builds.
 - Preserve the read-only product boundary. Do not introduce write operations
   without an explicit product decision and matching public API support.
 - Never put API keys in arguments, fixtures, logs, or committed config. Agent
-  flows should read `VISOR_API_KEY` or use `auth set-token --stdin`.
+  flows should read `VISOR_API_KEY`, use `auth set-token --stdin`, or sign in
+  with `visor login`, which stores the key without printing it.
+- Regeneration deletes any file under `cmd/` or `internal/` that the generator
+  does not emit. A hand-written file survives only when
+  `scripts/update-from-openapi.sh` excludes it from its rsync.
 - Treat output field names, envelopes, exit codes, and error text as public
   compatibility surfaces. Update tests and README examples with behavior.
 - Build both `visor` and `visor-mcp` when shared client or generated code
