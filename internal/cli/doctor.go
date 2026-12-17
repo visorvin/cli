@@ -91,12 +91,15 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 				header := cfg.AuthHeader()
 				if header == "" {
 					report["auth"] = "not configured"
-					report["auth_hint"] = "export VISOR_API_KEY=<your-key>"
+					report["auth_hint"] = "run 'visor login', or export VISOR_API_KEY=<your-key>"
 				} else {
 					authConfigured = true
 					authSource = cfg.AuthSource
 					report["auth"] = "configured"
 					report["auth_source"] = cfg.AuthSource
+				}
+				if claim, ok := pendingLoginFile(cfg).Load(time.Now()); ok {
+					report["pending_login"] = pendingLoginHint(claim)
 				}
 			}
 
@@ -249,6 +252,7 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			checkKeys := []struct{ key, label string }{
 				{"config", "Config"},
 				{"auth", "Auth"},
+				{"pending_login", "Sign-in"},
 				{"env_vars", "Env Vars"},
 				{"api", "API"},
 				{"api_compatibility", "API compatibility"},
@@ -263,6 +267,8 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 				s := fmt.Sprintf("%v", v)
 				indicator := green("OK")
 				switch {
+				case ck.key == "pending_login":
+					indicator = yellow("INFO")
 				case strings.HasPrefix(s, "INFO"):
 					indicator = yellow("INFO")
 				case strings.HasPrefix(s, "ERROR"):

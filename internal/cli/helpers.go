@@ -268,7 +268,8 @@ func classifyAPIError(err error, flags *rootFlags) error {
 			"\n      Run 'visor doctor' to check auth status."+
 			"\n      Response: "+cliutil.SanitizeErrorBody(msg), err))
 	case strings.Contains(msg, "HTTP 401"):
-		return authErr(fmt.Errorf("%w\nhint: check your token. Pipe it with: printf '%%s' \"$VISOR_API_KEY\" | visor auth set-token --stdin"+
+		return authErr(fmt.Errorf("%w\nhint: check your token. Sign in again with: visor login"+
+			"\n      or pipe a key: printf '%%s' \"$VISOR_API_KEY\" | visor auth set-token --stdin"+
 			"\n      or: export VISOR_API_KEY=<your-token>"+
 			"\n      Run 'visor doctor' to check auth status.", err))
 	case strings.Contains(msg, "HTTP 403"):

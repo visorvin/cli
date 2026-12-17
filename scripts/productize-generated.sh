@@ -57,10 +57,6 @@ if [ -f "$ROOT/scripts/patch-public-ready.py" ]; then
   python3 "$ROOT/scripts/patch-public-ready.py"
 fi
 
-if [ -f "$ROOT/scripts/patch-secure-auth.py" ]; then
-  python3 "$ROOT/scripts/patch-secure-auth.py"
-fi
-
 if [ -f "$ROOT/scripts/patch-agent-output.py" ]; then
   python3 "$ROOT/scripts/patch-agent-output.py"
 fi
@@ -181,6 +177,11 @@ fi
 # which mirrors every read-only Cobra command; analytics duplicates `sql`.
 rm -f internal/cli/tail.go internal/cli/analytics.go
 perl -0pi -e 's/\n\trootCmd\.AddCommand\(new(Tail|Analytics)Cmd\(flags\)\)//g' internal/cli/root.go
+
+# `visor login` is the top-level form of the hand-owned `visor auth login`.
+if ! rg -q 'newLoginCmd\(flags\)' internal/cli/root.go; then
+  perl -0pi -e 's/(\trootCmd\.AddCommand\(newAuthCmd\(flags\)\)\n)/$1\trootCmd.AddCommand(newLoginCmd(flags))\n/' internal/cli/root.go
+fi
 
 gofmt -w $(find cmd internal -type f -name '*.go')
 

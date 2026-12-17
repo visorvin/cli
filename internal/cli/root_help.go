@@ -31,6 +31,7 @@ Core Commands:
   facets        Get listing filter facets
   usage         Review API usage totals
   doctor        Check auth and connectivity
+  login         Sign in through your browser
   auth          Manage API credentials
 
 Agent Commands:
